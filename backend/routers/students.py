@@ -5,7 +5,6 @@ from database import engine
 from models import students
 from schemas import StudentCreate, StudentRead
 
-
 router = APIRouter(
     prefix="/students",
     tags=["Students"]

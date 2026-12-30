@@ -3,7 +3,6 @@ import os
 from sqlalchemy import URL
 from sqlalchemy.ext.asyncio import create_async_engine
 
-
 database_url = URL.create(
     "postgresql+asyncpg",
     host=os.environ["DB_HOST"],

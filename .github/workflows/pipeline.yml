@@ -1,0 +1,154 @@
+name: Lesson Booking CI/CD
+
+on:
+  pull_request:
+    branches: [main]                        # Check each PR targeting main
+  push:
+    branches: [main]                        # Check again after a merge or direct push
+
+permissions:
+  contents: read                            # Only the tag job needs write access
+
+concurrency:
+  group: lesson-booking-${{ github.ref }}    # Keep main and each PR independent
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build_and_test:
+    runs-on: ubuntu-latest                  # GitHub provides Docker and Compose
+    timeout-minutes: 15
+    outputs:
+      uploaded: ${{ steps.upload.outcome }} # Pass the upload result to deploy_test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python for Ruff
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'             # Match the API image
+
+      - name: Lint the API and tests
+        run: |
+          python -m pip install ruff==0.17.8
+          # Use the same rules in both folders. Fix errors locally.
+          ruff check --config backend/ruff.toml backend tests
+
+      - name: Start PostgreSQL 18 and build FastAPI
+        run: bash start.sh                  # Create .env, check the schema and wait for /health
+
+      - name: Test bookings and 100 concurrent requests
+        run: bash test.sh                   # Use a separate temporary database
+
+      - name: Check the running API over HTTP
+        run: |
+          base=http://127.0.0.1:8000
+          test "$(curl -fsS --max-time 10 "$base/health")" = "ok"
+          curl -fsS --max-time 10 "$base/openapi.json" -o /dev/null
+
+      # PRs and pushes containing #skip still run every check above.
+      - name: Save the tested Docker image
+        id: save
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main' &&
+          !contains(join(github.event.commits.*.message, ' '), '#skip')
+        run: |
+          container=$(docker compose -p pg18-lesson-bookings ps -q api)
+          image=$(docker inspect --format '{{.Image}}' "$container")
+          docker image tag "$image" "booking-api:$GITHUB_SHA"
+          docker image save -o booking-api.tar "booking-api:$GITHUB_SHA"
+
+      - name: Upload the image to GitHub Actions
+        id: upload
+        if: steps.save.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: booking-api-${{ github.sha }}
+          path: booking-api.tar             # Upload only the image, never .env or database files
+          if-no-files-found: error
+          retention-days: 1                 # Keep this artifact for one day
+          overwrite: true                   # Allow a rerun of the same workflow
+
+      - name: Stop the CI containers
+        if: always() && hashFiles('.env') != ''
+        run: docker compose -p pg18-lesson-bookings down
+
+  deploy_test:
+    needs: build_and_test                   # Wait for the first job to pass
+    if: needs.build_and_test.outputs.uploaded == 'success'
+    runs-on: ubuntu-latest                  # Start with a clean temporary runner
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout Compose and SQL files
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download the tested image
+        uses: actions/download-artifact@v8
+        with:
+          name: booking-api-${{ github.sha }}
+
+      - name: Deploy the image with a fresh PostgreSQL database
+        run: |
+          docker image load -i booking-api.tar
+          # Create a new password on this runner only.
+          umask 077
+          echo "BOOKING_LAB_PASSWORD=$(openssl rand -hex 24)" > .env
+
+          # This temporary override tells Compose to use the exact image we downloaded.
+          cat > verify.yaml <<'YAML_END'
+          services:
+            api:
+              image: booking-api:${GITHUB_SHA}
+              pull_policy: never
+          YAML_END
+
+          docker compose -p booking-verify -f compose.yaml -f verify.yaml up \
+            -d --no-build --wait --wait-timeout 120 db api
+
+      - name: Verify the image and the running API
+        run: |
+          container=$(docker compose -p booking-verify -f compose.yaml -f verify.yaml ps -q api)
+          expected=$(docker image inspect --format '{{.Id}}' "booking-api:$GITHUB_SHA")
+          test "$(docker inspect --format '{{.Image}}' "$container")" = "$expected"
+          base=http://127.0.0.1:8000
+          test "$(curl -fsS --max-time 10 "$base/health")" = "ok"
+          # The fresh database should contain no bookings.
+          curl -fsS --max-time 10 "$base/api/v1/bookings" -o bookings.json
+          python3 - <<'PY_END'
+          import json
+          with open("bookings.json") as response:
+              if json.load(response) != []:
+                  raise SystemExit("Expected an empty booking list")
+          PY_END
+          echo "Verified booking-api:$GITHUB_SHA with PostgreSQL 18." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the temporary test deployment
+        if: always() && hashFiles('verify.yaml') != ''
+        run: docker compose -p booking-verify -f compose.yaml -f verify.yaml down --volumes
+
+  tag_release:
+    needs: deploy_test                      # Skip the tag if the deployment failed or was skipped
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write                       # Allow this job to create a Git tag
+
+    steps:
+      - name: Checkout full history and tags
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Bump version and push tag
+        uses: anothrNick/github-tag-action@4ed44965e0db8dab2b466a16da04aec3cc312fd8 # 1.75.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # Provided by GitHub for this run
+          RELEASE_BRANCHES: main
+          DEFAULT_BUMP: patch                # Increment the last number by default

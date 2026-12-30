@@ -1,4 +1,3 @@
-from sqlalchemy import column, table
 from sqlalchemy import (
     BigInteger,
     DateTime,
