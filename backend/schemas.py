@@ -1,4 +1,5 @@
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Self
+
 from pydantic import (
     AwareDatetime,
     BaseModel,
@@ -6,7 +7,7 @@ from pydantic import (
     Field,
     model_validator,
 )
-from typing import Self
+
 
 class StudentCreate(BaseModel):
     model_config = ConfigDict(
